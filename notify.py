@@ -281,32 +281,239 @@ def send_notification(env: dict, title: str, content: str) -> dict:
     return results
 
 
+def parse_transcript_file(path: str) -> list:
+    """读取 Claude Code 的 transcript JSONL 文件，返回 entry 列表。
+
+    任何错误都返回空列表——绝不抛异常，避免影响 hook。
+    """
+    entries = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except Exception:
+        return []
+    return entries
+
+
+def _shorten_model(model: str) -> str:
+    """去掉模型名末尾的日期版本号：claude-sonnet-4-5-20250929 → claude-sonnet-4-5"""
+    parts = model.rsplit("-", 1)
+    if len(parts) == 2 and len(parts[1]) == 8 and parts[1].isdigit():
+        return parts[0]
+    return model
+
+
+def _format_duration(start_ts: str, end_ts: str) -> str:
+    """根据起止时间戳计算可读时长，失败返回空串"""
+    def _parse(ts: str):
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except Exception:
+            return None
+
+    start, end = _parse(start_ts), _parse(end_ts)
+    if not start or not end:
+        return ""
+    secs = int((end - start).total_seconds())
+    if secs <= 0:
+        return ""
+    if secs < 60:
+        return f"{secs}秒"
+    if secs < 3600:
+        return f"{secs // 60}分钟"
+    h, rem = divmod(secs, 3600)
+    m = rem // 60
+    if secs < 86400:
+        return f"{h}小时{m}分" if m else f"{h}小时"
+    d, h = divmod(h, 24)
+    return f"{d}天{h}小时" if h else f"{d}天"
+
+
+def _format_tokens(n: int) -> str:
+    """token 数格式化为 K/M"""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _truncate_text(text: str, limit: int = 800) -> str:
+    """截断长文本，并闭合可能未闭合的代码块"""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rstrip()
+    if cut.count("```") % 2 == 1:
+        cut += "\n```"
+    return cut + "\n\n…"
+
+
+def analyze_claude_session(entries: list) -> dict:
+    """从 transcript entries 中提取会话统计信息"""
+    stats = {
+        "last_text": "",
+        "edited_files": [],
+        "counts": {"edit": 0, "read": 0, "bash": 0, "agent": 0},
+        "total_tools": 0,
+        "output_tokens": 0,
+        "turns": 0,
+        "duration": "",
+        "git_branch": "",
+        "model": "",
+    }
+    if not entries:
+        return stats
+
+    edited = []
+    counts = {"edit": 0, "read": 0, "bash": 0, "agent": 0}
+    total_tools = output_tokens = turns = 0
+    model = git_branch = last_text = ""
+    first_ts = last_ts = None
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ts = entry.get("timestamp")
+        if ts:
+            first_ts = first_ts or ts
+            last_ts = ts
+        gb = entry.get("gitBranch")
+        if gb and not git_branch:
+            git_branch = gb
+
+        if entry.get("type") != "assistant":
+            continue
+        turns += 1
+        msg = entry.get("message") or {}
+        if not isinstance(msg, dict):
+            continue
+        if not model and msg.get("model"):
+            model = _shorten_model(msg["model"])
+        usage = msg.get("usage") or {}
+        if isinstance(usage, dict):
+            output_tokens += usage.get("output_tokens", 0) or 0
+        for block in (msg.get("content") or []):
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                t = (block.get("text") or "").strip()
+                if t:
+                    last_text = t  # 持续覆盖，最终保留最后一条助手文本
+            elif btype == "tool_use":
+                total_tools += 1
+                name = block.get("name", "")
+                inp = block.get("input") or {}
+                if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                    counts["edit"] += 1
+                    fp = inp.get("file_path") if isinstance(inp, dict) else None
+                    if fp and fp not in edited:
+                        edited.append(fp)
+                elif name == "Read":
+                    counts["read"] += 1
+                elif name == "Bash":
+                    counts["bash"] += 1
+                elif name == "Agent":
+                    counts["agent"] += 1
+
+    stats.update({
+        "last_text": last_text,
+        "edited_files": edited,
+        "counts": counts,
+        "total_tools": total_tools,
+        "output_tokens": output_tokens,
+        "turns": turns,
+        "duration": _format_duration(first_ts, last_ts),
+        "git_branch": git_branch,
+        "model": model,
+    })
+    return stats
+
+
 def format_message(source: str, event_type: str, data: dict) -> tuple:
     """格式化通知消息，返回 (title, content)"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     if source == "claude-code":
-        transcript = data.get("transcript", [])
-        last_message = ""
-        if transcript:
-            for item in reversed(transcript):
-                if item.get("type") == "assistant":
-                    msg = item.get("message", {})
-                    if isinstance(msg, dict):
-                        content_list = msg.get("content", [])
-                        for c in content_list:
-                            if isinstance(c, dict) and c.get("type") == "text":
-                                last_message = c.get("text", "")[:500]
-                                break
-                    break
+        cwd = data.get("cwd", "")
+        project = Path(cwd).name if cwd else "N/A"
+        session_id = data.get("session_id", "")
+
+        # Claude Code 通过 transcript_path 传入 JSONL 文件路径；兼容旧的内联 transcript
+        transcript_path = data.get("transcript_path")
+        entries = parse_transcript_file(transcript_path) if transcript_path else (data.get("transcript") or [])
+        stats = analyze_claude_session(entries)
+        c = stats["counts"]
 
         title = "🤖 Claude Code 任务完成"
-        content = f"""**时间**: {now}
-**工作目录**: {data.get('cwd', 'N/A')}
-**会话ID**: {data.get('session_id', 'N/A')[:8]}...
+        blocks = []
 
-**最后消息**:
-{last_message or '(无内容)'}"""
+        # 头部：项目 / 分支
+        header = f"**项目**: {project}"
+        if stats["git_branch"]:
+            header += f"  ·  **分支**: `{stats['git_branch']}`"
+        meta = []
+        if stats["duration"]:
+            meta.append(f"⏱ 耗时 {stats['duration']}")
+        if stats["turns"]:
+            meta.append(f"🔄 {stats['turns']} 轮")
+        if stats["model"]:
+            meta.append(f"🧠 {stats['model']}")
+        meta.append(f"🕐 {now}")
+        header += "\n" + "  ·  ".join(meta)
+        blocks.append(header)
+
+        # 工作总结（最后一条助手文本）
+        summary = _truncate_text(stats["last_text"], 800)
+        blocks.append("**📝 工作总结**\n\n" + (summary or "_(本次无文本输出)_"))
+
+        # 工具使用 + 修改文件
+        if stats["total_tools"]:
+            tool_bits = []
+            if c["edit"]:
+                tool_bits.append(f"✏️ 编辑 **{c['edit']}** 次（{len(stats['edited_files'])} 文件）")
+            if c["read"]:
+                tool_bits.append(f"📖 读取 **{c['read']}**")
+            if c["bash"]:
+                tool_bits.append(f"💻 命令 **{c['bash']}**")
+            if c["agent"]:
+                tool_bits.append(f"🤖 子任务 **{c['agent']}**")
+            tool_block = "**🔧 工具使用**\n\n" + "  ·  ".join(tool_bits)
+            if stats["edited_files"]:
+                files = "\n".join(f"- {Path(fp).name}" for fp in stats["edited_files"][:6])
+                rest = len(stats["edited_files"]) - 6
+                if rest > 0:
+                    files += f"\n- _…等共 {len(stats['edited_files'])} 个文件_"
+                tool_block += f"\n\n**📁 修改文件**\n\n{files}"
+            blocks.append(tool_block)
+
+        # 资源消耗
+        res_bits = []
+        if stats["output_tokens"]:
+            res_bits.append(f"输出 **{_format_tokens(stats['output_tokens'])}** tokens")
+        if stats["total_tools"]:
+            res_bits.append(f"工具调用 **{stats['total_tools']}** 次")
+        if res_bits:
+            blocks.append("**📊 资源消耗**\n\n" + "  ·  ".join(res_bits))
+
+        # 追溯信息（会话 ID / 工作目录）
+        tail = []
+        if session_id:
+            tail.append(f"`{session_id[:8]}`")
+        if cwd:
+            tail.append(f"`{cwd}`")
+        if tail:
+            blocks.append("  ·  ".join(tail))
+
+        content = "\n\n---\n\n".join(blocks)
 
     elif source == "codex":
         title = "🤖 Codex 任务完成"
